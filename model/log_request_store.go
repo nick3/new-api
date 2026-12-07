@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"maps"
@@ -44,8 +45,8 @@ func logDetailRetentionDays() int {
 
 func logDetailSnapshot(db *gorm.DB) *sql.TxOptions {
 	if db.Dialector.Name() == "sqlite" {
-		// A SQLite read transaction holds its snapshot until commit.
-		return nil
+		// ReadOnly selects BEGIN even when writers use _txlock=immediate.
+		return &sql.TxOptions{ReadOnly: true}
 	}
 	return &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}
 }
@@ -112,10 +113,22 @@ func retryableLogRequestWrite(err error) bool {
 	return false
 }
 
+func saveInlineLogDetail(db *gorm.DB, detail *LogDetail) error {
+	// A newer replica can receive requests before the master migrates the
+	// log database. Inline details only require the original four columns.
+	return db.Select("LogId", "CreatedAt", "RequestBody", "ResponseBody").
+		Clauses(clause.OnConflict{DoNothing: true}).Create(detail).Error
+}
+
 func saveLogDetail(db *gorm.DB, userID int, detail *LogDetail) error {
+	// Detail storage is best effort. Use one deadline for the bucket lock,
+	// inserts, retries, and checking an uncertain commit.
+	ctx, cancel := context.WithTimeout(db.Statement.Context, 30*time.Second)
+	defer cancel()
+	db = db.WithContext(ctx)
 	manifest, chunks := planLogRequest(userID, detail.CreatedAt, string(detail.RequestBody))
 	if manifest == "" {
-		return db.Clauses(clause.OnConflict{DoNothing: true}).Create(detail).Error
+		return saveInlineLogDetail(db, detail)
 	}
 
 	bucket := LogRequestBucket{BucketDay: detail.CreatedAt / 86400, UserID: userID}
@@ -150,12 +163,15 @@ func saveLogDetail(db *gorm.DB, userID int, detail *LogDetail) error {
 		if err == nil {
 			return nil
 		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if errors.Is(err, errLogRequestBucketMissing) {
 			createBucket = true
 			continue
 		}
 		if errors.Is(err, errLogRequestBucketExpired) {
-			return db.Clauses(clause.OnConflict{DoNothing: true}).Create(detail).Error
+			return saveInlineLogDetail(db, detail)
 		}
 		if retryableLogRequestWrite(err) && attempt < 2 {
 			attempt++

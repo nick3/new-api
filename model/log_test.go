@@ -13,6 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 
 	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -100,6 +101,11 @@ func verifyLogRequestDedup(t *testing.T) {
 
 func verifyPostgresLogRequestCleanup(t *testing.T, id int, dayStart int64, body string) {
 	t.Helper()
+	pool, err := LOG_DB.DB()
+	require.NoError(t, err)
+	if pool.Stats().MaxOpenConnections == 1 {
+		t.Skip("concurrent publisher and cleaner require two log database connections")
+	}
 	t.Setenv("LOG_REQUEST_DEDUP_MODE", "write")
 	require.NoError(t, configureLogRequestDedup())
 	db := LOG_DB
@@ -413,6 +419,25 @@ func useLogPerformanceDatabase(t testing.TB) {
 	initCol()
 }
 
+func TestLogDetailWriteDeadline(t *testing.T) {
+	useLogPerformanceDatabase(t)
+	var deadline time.Time
+	require.NoError(t, LOG_DB.Callback().Create().Before("gorm:create").Register("test:detail-deadline", func(tx *gorm.DB) {
+		deadline, _ = tx.Statement.Context.Deadline()
+	}))
+	t.Cleanup(func() { require.NoError(t, LOG_DB.Callback().Create().Remove("test:detail-deadline")) })
+	start := time.Now()
+	require.NoError(t, saveLogDetail(LOG_DB, 0, &LogDetail{LogId: 1, ResponseBody: "ok"}))
+	require.True(t, deadline.After(start), "an unbounded caller must still get a deadline")
+	assert.LessOrEqual(t, time.Until(deadline), 30*time.Second)
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	require.NoError(t, saveLogDetail(LOG_DB.WithContext(ctx), 0, &LogDetail{LogId: 2, ResponseBody: "ok"}))
+	parentDeadline, _ := ctx.Deadline()
+	assert.Equal(t, parentDeadline, deadline)
+}
+
 func TestLogListsDoNotLoadBodies(t *testing.T) {
 	useLogPerformanceDatabase(t)
 	entry := &Log{UserId: 42, TokenId: 11, CreatedAt: 1, Type: LogTypeConsume}
@@ -634,6 +659,33 @@ func TestUserLogCountStaysExactAboveTenThousand(t *testing.T) {
 	assert.Len(t, logs, 100)
 }
 
+func TestInlineLogDetailBeforeMasterMigration(t *testing.T) {
+	t.Setenv("LOG_PERF_MAIN_DSN", "local")
+	t.Setenv("LOG_PERF_LOG_DSN", "local")
+	useLogPerformanceDatabase(t)
+	require.NoError(t, LOG_DB.Migrator().DropTable(&LogDetail{}))
+	require.NoError(t, LOG_DB.Exec("CREATE TABLE log_details (log_id INTEGER PRIMARY KEY, request_body TEXT, response_body TEXT, created_at BIGINT)").Error)
+
+	previous := activeLogRequestPolicy.Load()
+	t.Cleanup(func() { activeLogRequestPolicy.Store(previous) })
+	t.Setenv("LOG_REQUEST_DEDUP_USERS", "42")
+	body := `{"messages":[{"content":"` + strings.Repeat("agent history ", 1200) + `"}]}`
+	for _, mode := range []string{"off", "observe"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv("LOG_REQUEST_DEDUP_MODE", mode)
+			require.NoError(t, configureLogRequestDedup())
+			log := &Log{UserId: 42, CreatedAt: 1}
+			require.NoError(t, LOG_DB.Create(log).Error)
+			persistLogDetail(nil, log, body, "tool result")
+			detail, err := GetLogDetail(context.Background(), log.Id, LogDetailScope{UserId: 42})
+			require.NoError(t, err)
+			require.NotNil(t, detail)
+			assert.Equal(t, LargeText(body), detail.RequestBody)
+			assert.Equal(t, LargeText("tool result"), detail.ResponseBody)
+		})
+	}
+}
+
 func TestLogRequestObservationKeepsRawWritesAndScopesEstimates(t *testing.T) {
 	previous := activeLogRequestPolicy.Load()
 	t.Cleanup(func() { activeLogRequestPolicy.Store(previous) })
@@ -754,4 +806,37 @@ func TestLogRequestCodecProtocolFields(t *testing.T) {
 		assert.Empty(t, manifest)
 		assert.Empty(t, chunks)
 	}
+}
+
+func TestSQLiteLogDetailReadsCommittedBodyWhileWriterIsActive(t *testing.T) {
+	// Use the production WAL and transaction mode. A zero busy timeout makes a
+	// reader that tries to acquire the active writer's lock fail immediately.
+	dsn := filepath.Join(t.TempDir(), "logs.db") + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(0)&_txlock=immediate"
+	db, err := gorm.Open(sqlite.Open(dsn), newGormConfig(true))
+	require.NoError(t, err)
+	pool, err := db.DB()
+	require.NoError(t, err)
+	pool.SetMaxOpenConns(2)
+	t.Cleanup(func() { require.NoError(t, pool.Close()) })
+	previousDB, previousType := LOG_DB, common.LogDatabaseType()
+	LOG_DB = db
+	common.SetLogDatabaseType(common.DatabaseTypeSQLite)
+	t.Cleanup(func() {
+		LOG_DB = previousDB
+		common.SetLogDatabaseType(previousType)
+	})
+	require.NoError(t, db.AutoMigrate(&Log{}, &LogDetail{}))
+	entry := &Log{UserId: 42}
+	require.NoError(t, db.Create(entry).Error)
+	require.NoError(t, db.Create(&LogDetail{LogId: entry.Id, RequestBody: "committed"}).Error)
+
+	writer := db.Begin()
+	require.NoError(t, writer.Error)
+	defer writer.Rollback()
+	require.NoError(t, writer.Model(&LogDetail{}).Where("log_id = ?", entry.Id).Update("request_body", "pending").Error)
+
+	detail, err := GetLogDetail(context.Background(), entry.Id, LogDetailScope{UserId: 42})
+	require.NoError(t, err)
+	require.NotNil(t, detail)
+	assert.Equal(t, LargeText("committed"), detail.RequestBody)
 }
