@@ -13,11 +13,150 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 
 	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
 )
+
+func verifyLogRequestDedup(t *testing.T) {
+	t.Helper()
+	previousPolicy := activeLogRequestPolicy.Load()
+	t.Cleanup(func() { activeLogRequestPolicy.Store(previousPolicy) })
+	t.Setenv("LOG_REQUEST_DEDUP_MODE", "write")
+	t.Setenv("LOG_REQUEST_DEDUP_USERS", "42")
+	require.NoError(t, configureLogRequestDedup())
+	previousRetention := common.DetailedLogRetentionDays
+	common.DetailedLogRetentionDays = 0
+	t.Cleanup(func() { common.DetailedLogRetentionDays = previousRetention })
+	dayStart := (time.Now().Unix()/86400 - 2) * 86400
+	body := ` { "messages" : [{"role":"user","content":"` + strings.Repeat("历史记录🧪", 1600) + `"}], "temperature":1.00 } `
+	response := LargeText(" raw response 世界 ")
+	ctx := context.Background()
+	var ids []int
+	for i, userID := range []int{42, 42, 43} {
+		now := dayStart + int64(i)
+		summary := &Log{UserId: userID, TokenId: 11, CreatedAt: now}
+		require.NoError(t, LOG_DB.Create(summary).Error)
+		require.NoError(t, saveLogDetail(LOG_DB, userID, &LogDetail{
+			LogId: summary.Id, CreatedAt: now, RequestBody: LargeText(body), ResponseBody: response,
+		}))
+		ids = append(ids, summary.Id)
+	}
+	// A retry with different bytes must preserve the first successful write.
+	require.NoError(t, saveLogDetail(LOG_DB, 42, &LogDetail{
+		LogId: ids[0], CreatedAt: dayStart, RequestBody: LargeText(strings.ReplaceAll(body, "历史", "更新")), ResponseBody: "retry",
+	}))
+	var chunks int64
+	require.NoError(t, LOG_DB.Model(&LogRequestChunk{}).Where("user_id = ? AND bucket_day = ?", 42, dayStart/86400).Count(&chunks).Error)
+	assert.EqualValues(t, 1, chunks)
+	var raw []LogDetail
+	require.NoError(t, LOG_DB.Where("log_id IN ?", ids).Order("log_id").Find(&raw).Error)
+	require.Len(t, raw, 3)
+	assert.NotNil(t, raw[0].RequestDay)
+	assert.NotNil(t, raw[1].RequestDay)
+	assert.Nil(t, raw[2].RequestDay)
+	assert.Equal(t, body, string(raw[2].RequestBody))
+	t.Setenv("LOG_REQUEST_DEDUP_MODE", "off")
+	require.NoError(t, configureLogRequestDedup())
+	batch, err := GetLogDetailsByIDs(ids)
+	require.NoError(t, err)
+	require.Len(t, batch, 3)
+	for _, id := range ids {
+		assert.Equal(t, body, string(batch[id].RequestBody))
+		assert.Equal(t, response, batch[id].ResponseBody)
+	}
+	denied, err := GetLogDetail(ctx, ids[0], LogDetailScope{UserId: 43, TokenId: 11})
+	assert.ErrorIs(t, err, gorm.ErrRecordNotFound)
+	assert.Nil(t, denied)
+	allowed, err := GetLogDetail(ctx, ids[0], LogDetailScope{UserId: 42, TokenId: 11})
+	require.NoError(t, err)
+	require.NotNil(t, allowed)
+	assert.Equal(t, LargeText(body), allowed.RequestBody)
+	assert.Equal(t, response, allowed.ResponseBody)
+
+	for i := range 2 {
+		deleted, err := deleteExpiredLogDetailBatch(ctx, dayStart+int64(i+1), 1)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, deleted)
+		if i == 1 && LOG_DB.Dialector.Name() == "postgres" {
+			// Both old manifests have expired. A delayed publisher can still
+			// share their bucket before the cleaner acquires its exclusive lock.
+			t.Run("cleanup_waits_for_publisher", func(t *testing.T) {
+				verifyPostgresLogRequestCleanup(t, ids[1], dayStart, body)
+			})
+		}
+		chunksDeleted, err := deleteExpiredLogRequestChunkBatch(ctx, dayStart+86400, 1)
+		require.NoError(t, err)
+		assert.EqualValues(t, i, chunksDeleted)
+		if i == 0 {
+			remaining, err := GetLogDetail(ctx, ids[1], LogDetailScope{UserId: 42})
+			require.NoError(t, err)
+			require.NotNil(t, remaining)
+			assert.Equal(t, LargeText(body), remaining.RequestBody)
+		}
+	}
+}
+
+func verifyPostgresLogRequestCleanup(t *testing.T, id int, dayStart int64, body string) {
+	t.Helper()
+	pool, err := LOG_DB.DB()
+	require.NoError(t, err)
+	if pool.Stats().MaxOpenConnections == 1 {
+		t.Skip("concurrent publisher and cleaner require two log database connections")
+	}
+	t.Setenv("LOG_REQUEST_DEDUP_MODE", "write")
+	require.NoError(t, configureLogRequestDedup())
+	db := LOG_DB
+	writer := db.Begin()
+	require.NoError(t, writer.Error)
+	defer writer.Rollback()
+	require.NoError(t, saveLogDetail(writer, 42, &LogDetail{LogId: id, CreatedAt: dayStart, RequestBody: LargeText(body)}))
+
+	require.NoError(t, db.Connection(func(cleaner *gorm.DB) error {
+		if err := cleaner.Exec("SET default_transaction_isolation = 'repeatable read'").Error; err != nil {
+			return err
+		}
+		defer cleaner.Exec("RESET default_transaction_isolation")
+		var pid int
+		if err := cleaner.Raw("SELECT pg_backend_pid()").Scan(&pid).Error; err != nil {
+			return err
+		}
+		LOG_DB = cleaner
+		var deleted int64
+		var cleanErr error
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			deleted, cleanErr = deleteExpiredLogRequestChunkBatch(ctx, dayStart+86400, 1)
+		}()
+		defer func() {
+			cancel()
+			<-done
+			LOG_DB = db
+		}()
+		// Observe the lock before committing. This places the GC's locking
+		// SELECT before the publisher's commit regardless of scheduler timing.
+		require.Eventually(t, func() bool {
+			var blocked bool
+			err := writer.Raw("SELECT pg_backend_pid() = ANY(pg_blocking_pids(?))", pid).Scan(&blocked).Error
+			return err == nil && blocked
+		}, 5*time.Second, 10*time.Millisecond)
+		require.NoError(t, writer.Commit().Error)
+		<-done
+		require.NoError(t, cleanErr)
+		require.Zero(t, deleted, "a committed manifest still references the bucket")
+		return nil
+	}))
+
+	details, err := GetLogDetailsByIDs([]int{id})
+	require.NoError(t, err)
+	require.NotNil(t, details[id])
+	assert.Equal(t, body, string(details[id].RequestBody))
+	require.NoError(t, db.Where("log_id = ?", id).Delete(&LogDetail{}).Error)
+}
 
 func TestLogDetailMigrationAndScopedMetadata(t *testing.T) {
 	for _, separate := range []bool{false, true} {
@@ -70,7 +209,7 @@ func TestLogDetailMigrationAndScopedMetadata(t *testing.T) {
 			require.NoError(t, InitLogDB())
 			require.NoError(t, DB.AutoMigrate(&SystemTaskLock{}))
 			require.NoError(t, DB.Where("type = ?", logDetailCleanupLockType).Delete(&SystemTaskLock{}).Error)
-			for _, table := range []any{&Log{}, &LogDetail{}, &AuditLog{}} {
+			for _, table := range []any{&Log{}, &LogDetail{}, &LogRequestChunk{}, &LogRequestBucket{}, &AuditLog{}} {
 				require.NoError(t, LOG_DB.Where("1 = 1").Delete(table).Error)
 			}
 			logDB := LOG_DB
@@ -189,6 +328,7 @@ func TestLogDetailMigrationAndScopedMetadata(t *testing.T) {
 				require.NoError(t, logDB.Model(tc.model).Count(&count).Error)
 				assert.Equal(t, tc.count, count)
 			}
+			verifyLogRequestDedup(t)
 		})
 	}
 }
@@ -277,6 +417,25 @@ func useLogPerformanceDatabase(t testing.TB) {
 		require.NoError(t, mainDB.Where("type = ?", logDetailCleanupLockType).Delete(&SystemTaskLock{}).Error)
 	})
 	initCol()
+}
+
+func TestLogDetailWriteDeadline(t *testing.T) {
+	useLogPerformanceDatabase(t)
+	var deadline time.Time
+	require.NoError(t, LOG_DB.Callback().Create().Before("gorm:create").Register("test:detail-deadline", func(tx *gorm.DB) {
+		deadline, _ = tx.Statement.Context.Deadline()
+	}))
+	t.Cleanup(func() { require.NoError(t, LOG_DB.Callback().Create().Remove("test:detail-deadline")) })
+	start := time.Now()
+	require.NoError(t, saveLogDetail(LOG_DB, 0, &LogDetail{LogId: 1, ResponseBody: "ok"}))
+	require.True(t, deadline.After(start), "an unbounded caller must still get a deadline")
+	assert.LessOrEqual(t, time.Until(deadline), 30*time.Second)
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	require.NoError(t, saveLogDetail(LOG_DB.WithContext(ctx), 0, &LogDetail{LogId: 2, ResponseBody: "ok"}))
+	parentDeadline, _ := ctx.Deadline()
+	assert.Equal(t, parentDeadline, deadline)
 }
 
 func TestLogListsDoNotLoadBodies(t *testing.T) {
@@ -498,4 +657,186 @@ func TestUserLogCountStaysExactAboveTenThousand(t *testing.T) {
 	logs, _, err = GetAllLogs(LogFilter{}, -1, 1000)
 	require.NoError(t, err)
 	assert.Len(t, logs, 100)
+}
+
+func TestInlineLogDetailBeforeMasterMigration(t *testing.T) {
+	t.Setenv("LOG_PERF_MAIN_DSN", "local")
+	t.Setenv("LOG_PERF_LOG_DSN", "local")
+	useLogPerformanceDatabase(t)
+	require.NoError(t, LOG_DB.Migrator().DropTable(&LogDetail{}))
+	require.NoError(t, LOG_DB.Exec("CREATE TABLE log_details (log_id INTEGER PRIMARY KEY, request_body TEXT, response_body TEXT, created_at BIGINT)").Error)
+
+	previous := activeLogRequestPolicy.Load()
+	t.Cleanup(func() { activeLogRequestPolicy.Store(previous) })
+	t.Setenv("LOG_REQUEST_DEDUP_USERS", "42")
+	body := `{"messages":[{"content":"` + strings.Repeat("agent history ", 1200) + `"}]}`
+	for _, mode := range []string{"off", "observe"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv("LOG_REQUEST_DEDUP_MODE", mode)
+			require.NoError(t, configureLogRequestDedup())
+			log := &Log{UserId: 42, CreatedAt: 1}
+			require.NoError(t, LOG_DB.Create(log).Error)
+			persistLogDetail(nil, log, body, "tool result")
+			detail, err := GetLogDetail(context.Background(), log.Id, LogDetailScope{UserId: 42})
+			require.NoError(t, err)
+			require.NotNil(t, detail)
+			assert.Equal(t, LargeText(body), detail.RequestBody)
+			assert.Equal(t, LargeText("tool result"), detail.ResponseBody)
+		})
+	}
+}
+
+func TestLogRequestObservationKeepsRawWritesAndScopesEstimates(t *testing.T) {
+	previous := activeLogRequestPolicy.Load()
+	t.Cleanup(func() { activeLogRequestPolicy.Store(previous) })
+	t.Setenv("LOG_REQUEST_DEDUP_MODE", "observe")
+	t.Setenv("LOG_REQUEST_DEDUP_USERS", "42,43")
+	require.NoError(t, configureLogRequestDedup())
+	body := `{"messages":[{"content":"` + strings.Repeat("abcd", 3000) + `"}]}`
+	manifest, chunks := encodeLogRequest(body)
+	require.Len(t, chunks, 1)
+	var chunkBytes int64
+	for _, chunk := range chunks {
+		chunkBytes += int64(len(chunk))
+	}
+	for _, req := range []struct {
+		user int
+		day  int64
+	}{{42, 1}, {42, 1}, {43, 1}, {42, 2}, {44, 2}} {
+		representation, pending := planLogRequest(req.user, req.day*86400, body)
+		assert.Empty(t, representation)
+		assert.Empty(t, pending)
+	}
+	window := activeLogRequestPolicy.Load().observe.window
+	assert.EqualValues(t, 4, window.requests)
+	assert.EqualValues(t, 3, window.newChunks)
+	assert.EqualValues(t, 4*len(body), window.inputBytes)
+	assert.Equal(t, int64(4*len(manifest))+3*chunkBytes, window.projectedBytes)
+
+	t.Setenv("LOG_REQUEST_DEDUP_USERS", "42,invalid")
+	require.Error(t, configureLogRequestDedup())
+}
+
+func TestLogRequestCodecRoundTripAndReuse(t *testing.T) {
+	a := `{"role":"system", "content":"` + strings.Repeat("猫", 3000) + `\u0041"}`
+	b := `{"role":"user","content":"` + strings.Repeat("b", 5000) + `"}`
+	c := `{"role":"user","content":"` + strings.Repeat("c", 5000) + `"}`
+	body := " \n" + `{"model":"one","mess\u0061ges" : [ ` + a + ",\r\n" + b +
+		`], "messages":[` + a + `],"temperature":1.0e-1}` + "\t"
+	manifest, chunks := encodeLogRequest(body)
+	require.NotEmpty(t, manifest)
+	keys, err := logRequestChunkKeys(manifest)
+	require.NoError(t, err)
+	assert.Len(t, keys, 2)
+	require.Len(t, chunks, 2)
+	recovered, err := decodeLogRequest(manifest, chunks)
+	require.NoError(t, err)
+	assert.Equal(t, body, recovered)
+
+	branch := `{"messages":[` + b + "," + c + "," + a + `],"model":"two"}`
+	branched, branchChunks := encodeLogRequest(branch)
+	require.Len(t, branchChunks, 3)
+	for key, raw := range chunks {
+		assert.Equal(t, raw, branchChunks[key])
+	}
+	recovered, err = decodeLogRequest(branched, branchChunks)
+	require.NoError(t, err)
+	assert.Equal(t, branch, recovered)
+
+	for _, key := range keys {
+		raw := chunks[key]
+		delete(chunks, key)
+		_, err = decodeLogRequest(manifest, chunks)
+		require.Error(t, err)
+		chunks[key] = strings.Repeat("x", len(raw))
+		_, err = decodeLogRequest(manifest, chunks)
+		require.Error(t, err)
+		chunks[key] = raw
+	}
+	_, err = decodeLogRequest(strings.Replace(manifest, "one", "two", 1), chunks)
+	require.Error(t, err)
+	for _, bad := range []string{"", "null", "{}", strings.Replace(manifest, `"v":1`, `"v":2`, 1)} {
+		_, err = logRequestChunkKeys(bad)
+		assert.Error(t, err)
+	}
+}
+
+func TestLogRequestCodecProtocolFields(t *testing.T) {
+	longText := `"` + strings.Repeat("abc🦊", 42000) + `"`
+	obj := `{"text":` + longText + `}`
+	for _, field := range []string{
+		`"input":` + longText, `"input":[` + obj + `]`, `"contents":[` + obj + `]`,
+		`"tools":[` + obj + `]`, `"system":` + longText, `"system":[` + obj + `]`,
+		`"instructions":` + longText, `"systemInstruction":` + obj,
+	} {
+		body := "{" + field + "}"
+		manifest, chunks := encodeLogRequest(body)
+		require.NotEmpty(t, manifest)
+		require.Greater(t, len(chunks), 1)
+		for _, raw := range chunks {
+			assert.LessOrEqual(t, len(raw), 256<<10)
+			assert.Equal(t, raw, strings.ToValidUTF8(raw, "?"))
+		}
+		recovered, err := decodeLogRequest(manifest, chunks)
+		require.NoError(t, err)
+		assert.Equal(t, body, recovered)
+	}
+
+	entry := `{"role":"user","content":"` + strings.Repeat("a", 350) + `"}`
+	prefix := strings.Repeat(entry+",", 24)
+	first, reused := encodeLogRequest(`{"messages":[` + prefix + entry + `]}`)
+	require.NotEmpty(t, first)
+	require.NotEmpty(t, reused)
+	nextBody := `{"messages":[` + prefix + entry + "," + entry + `]}`
+	next, chunks := encodeLogRequest(nextBody)
+	for key, raw := range reused {
+		assert.Equal(t, raw, chunks[key])
+	}
+	recovered, err := decodeLogRequest(next, chunks)
+	require.NoError(t, err)
+	assert.Equal(t, nextBody, recovered)
+
+	for _, body := range []string{
+		`{"input":"short"}`, `{"unrelated":` + longText + `}`, `{"messages":` + longText + `}`,
+		`{"instructions":[` + obj + `]}`, `{"input":` + obj + `}`, `{"systemInstruction":` + longText + `}`,
+		`{"messages":[` + obj + `,42]}`, `{"messages":[` + obj + `]}` + " trailing",
+		`[` + obj + `]`, `{"contents":[` + obj + `],"x":"` + string([]byte{255}) + `"}`,
+	} {
+		manifest, chunks := encodeLogRequest(body)
+		assert.Empty(t, manifest)
+		assert.Empty(t, chunks)
+	}
+}
+
+func TestSQLiteLogDetailReadsCommittedBodyWhileWriterIsActive(t *testing.T) {
+	// Use the production WAL and transaction mode. A zero busy timeout makes a
+	// reader that tries to acquire the active writer's lock fail immediately.
+	dsn := filepath.Join(t.TempDir(), "logs.db") + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(0)&_txlock=immediate"
+	db, err := gorm.Open(sqlite.Open(dsn), newGormConfig(true))
+	require.NoError(t, err)
+	pool, err := db.DB()
+	require.NoError(t, err)
+	pool.SetMaxOpenConns(2)
+	t.Cleanup(func() { require.NoError(t, pool.Close()) })
+	previousDB, previousType := LOG_DB, common.LogDatabaseType()
+	LOG_DB = db
+	common.SetLogDatabaseType(common.DatabaseTypeSQLite)
+	t.Cleanup(func() {
+		LOG_DB = previousDB
+		common.SetLogDatabaseType(previousType)
+	})
+	require.NoError(t, db.AutoMigrate(&Log{}, &LogDetail{}))
+	entry := &Log{UserId: 42}
+	require.NoError(t, db.Create(entry).Error)
+	require.NoError(t, db.Create(&LogDetail{LogId: entry.Id, RequestBody: "committed"}).Error)
+
+	writer := db.Begin()
+	require.NoError(t, writer.Error)
+	defer writer.Rollback()
+	require.NoError(t, writer.Model(&LogDetail{}).Where("log_id = ?", entry.Id).Update("request_body", "pending").Error)
+
+	detail, err := GetLogDetail(context.Background(), entry.Id, LogDetailScope{UserId: 42})
+	require.NoError(t, err)
+	require.NotNil(t, detail)
+	assert.Equal(t, LargeText("committed"), detail.RequestBody)
 }

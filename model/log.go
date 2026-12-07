@@ -2,7 +2,8 @@ package model
 
 import (
 	"context"
-	"errors"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -102,10 +103,12 @@ type Log struct {
 }
 
 type LogDetail struct {
-	LogId        int       `json:"log_id" gorm:"primaryKey"`
-	RequestBody  LargeText `json:"request_body"`
-	ResponseBody LargeText `json:"response_body"`
-	CreatedAt    int64     `json:"created_at" gorm:"bigint;index;autoCreateTime"`
+	LogId         int       `json:"log_id" gorm:"primaryKey"`
+	RequestBody   LargeText `json:"request_body"`
+	ResponseBody  LargeText `json:"response_body"`
+	CreatedAt     int64     `json:"created_at" gorm:"bigint;index;autoCreateTime"`
+	RequestDay    *int64    `json:"-" gorm:"index:idx_log_detail_request_bucket,priority:1"`
+	RequestUserID *int      `json:"-" gorm:"index:idx_log_detail_request_bucket,priority:2"`
 }
 
 func (LogDetail) TableName() string {
@@ -357,7 +360,7 @@ func RecordErrorLog(c *gin.Context, userId int, channelId int, modelName string,
 		logger.LogError(c, common.LogText("failed to record log: %s", err.Error()))
 	}
 	reqPreview, respPreview := resolveLogPayloads(c, "", "")
-	persistLogDetail(c, log.Id, reqPreview, respPreview)
+	persistLogDetail(c, log, reqPreview, respPreview)
 }
 
 type RecordConsumeLogParams struct {
@@ -423,7 +426,7 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 		logger.LogError(c, common.LogText("failed to record log: %s", err.Error()))
 	}
 	requestPreview, responsePreview := resolveLogPayloads(c, params.RequestBodyPreview, params.ResponseBodyPreview)
-	persistLogDetail(c, log.Id, requestPreview, responsePreview)
+	persistLogDetail(c, log, requestPreview, responsePreview)
 	if common.DataExportEnabled {
 		var cacheReadTokens, cacheCreationTokens int
 		if other != nil {
@@ -585,27 +588,17 @@ func resolveLogPayloads(c *gin.Context, requestPreview string, responsePreview s
 	return request, response
 }
 
-func persistLogDetail(c *gin.Context, logId int, request string, response string) {
-	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+func persistLogDetail(c *gin.Context, log *Log, request, response string) {
+	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) || log.Id == 0 || (request == "" && response == "") {
 		return
 	}
-	if logId == 0 {
-		return
-	}
-	if request == "" && response == "" {
-		return
-	}
-	detail := &LogDetail{
-		LogId:        logId,
-		RequestBody:  LargeText(request),
-		ResponseBody: LargeText(response),
-	}
-	if err := LOG_DB.Create(detail).Error; err != nil {
+	detail := &LogDetail{LogId: log.Id, RequestBody: LargeText(request), ResponseBody: LargeText(response), CreatedAt: log.CreatedAt}
+	if err := saveLogDetail(LOG_DB, log.UserId, detail); err != nil {
 		ctx := context.Background()
 		if c != nil {
 			ctx = c
 		}
-		logger.LogError(ctx, "failed to record log detail: "+err.Error())
+		logger.LogError(ctx, "failed to record log detail: "+sanitizeDBError(err).Error())
 	}
 }
 
@@ -778,16 +771,22 @@ func GetUserLogsWithContext(ctx context.Context, userId int, filter LogFilter, s
 }
 
 func GetLogDetailsByIDs(ids []int) (map[int]*LogDetail, error) {
-	if len(ids) == 0 {
-		return map[int]*LogDetail{}, nil
+	result := map[int]*LogDetail{}
+	if len(ids) == 0 || common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+		return result, nil
 	}
-	var details []*LogDetail
-	if err := LOG_DB.Where("log_id IN ?", ids).Find(&details).Error; err != nil {
+	err := LOG_DB.Transaction(func(tx *gorm.DB) error {
+		for batch := range slices.Chunk(ids, logRequestQueryBatch) {
+			details, err := loadLogDetails(tx, batch, nil)
+			if err != nil {
+				return err
+			}
+			maps.Copy(result, details)
+		}
+		return nil
+	}, logDetailSnapshot(LOG_DB))
+	if err != nil {
 		return nil, err
-	}
-	result := make(map[int]*LogDetail, len(details))
-	for _, detail := range details {
-		result[detail.LogId] = detail
 	}
 	return result, nil
 }
@@ -804,31 +803,29 @@ func GetLogDetail(ctx context.Context, logId int, scope LogDetailScope) (*LogDet
 	if logId <= 0 || common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		return nil, gorm.ErrRecordNotFound
 	}
-	query := LOG_DB.WithContext(ctx).Model(&Log{}).Select("id").Where("id = ?", logId)
-	if scope.TokenId > 0 {
-		if scope.UserId <= 0 {
-			return nil, gorm.ErrRecordNotFound
+	if (scope.TokenId > 0 || !scope.Admin) && scope.UserId <= 0 {
+		return nil, gorm.ErrRecordNotFound
+	}
+	var detail *LogDetail
+	err := LOG_DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		query := tx.Model(&Log{}).Select("user_id").Where("id = ?", logId)
+		if scope.TokenId > 0 {
+			query = query.Where("user_id = ? AND token_id = ?", scope.UserId, scope.TokenId)
+		} else if !scope.Admin {
+			query = query.Where("user_id = ?", scope.UserId)
 		}
-		query = query.Where("user_id = ? AND token_id = ?", scope.UserId, scope.TokenId)
-	} else if !scope.Admin {
-		if scope.UserId <= 0 {
-			return nil, gorm.ErrRecordNotFound
+		var log Log
+		if err := query.Take(&log).Error; err != nil {
+			return err
 		}
-		query = query.Where("user_id = ?", scope.UserId)
-	}
-	var log Log
-	if err := query.Take(&log).Error; err != nil {
-		return nil, err
-	}
-	var detail LogDetail
-	err := LOG_DB.WithContext(ctx).Where("log_id = ?", logId).Take(&detail).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, nil
-	}
+		details, err := loadLogDetails(tx, []int{logId}, &log.UserId)
+		detail = details[logId]
+		return err
+	}, logDetailSnapshot(LOG_DB))
 	if err != nil {
 		return nil, err
 	}
-	return &detail, nil
+	return detail, nil
 }
 
 // StreamAllLogs calls fn with each log matching filter, newest first, as an
