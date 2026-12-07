@@ -8,6 +8,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
+	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
@@ -57,7 +58,7 @@ func pruneExpiredLogDetails(parent context.Context) {
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		return
 	}
-	days := common.DetailedLogRetentionDays
+	days := logDetailRetentionDays()
 	if days <= 0 {
 		return
 	}
@@ -88,23 +89,108 @@ func pruneExpiredLogDetails(parent context.Context) {
 
 	cutoff := time.Now().AddDate(0, 0, -days).Unix()
 	var totalDeleted int64
-	for {
-		deleted, err := deleteExpiredLogDetailBatch(ctx, cutoff, logDetailCleanupBatchSize)
+	// Leave part of the lease for reclaiming old chunks even if a backlog of
+	// legacy full-body rows exhausts the detail deletion budget.
+	detailCtx, stopDetails := context.WithTimeout(ctx, logDetailCleanupTimeout*4/5)
+	defer stopDetails()
+	batchSize := 4
+	for detailCtx.Err() == nil {
+		start := time.Now()
+		deleted, err := deleteExpiredLogDetailBatch(detailCtx, cutoff, batchSize)
 		if err != nil {
+			// A batch of large legacy requests can time out repeatedly at the
+			// head of the queue. Retry the same cutoff in a smaller transaction.
+			if batchSize > 1 && detailCtx.Err() == nil && time.Since(start) >= logCleanupBatchTimeout*4/5 {
+				batchSize = max(1, batchSize/2)
+				if WaitLogCleanupBatch(detailCtx) == nil {
+					continue
+				}
+			}
 			logger.LogError(ctx, common.LogText("failed to prune log detail records: %s", err.Error()))
 			break
 		}
 		totalDeleted += deleted
-		if deleted < logDetailCleanupBatchSize {
+		if deleted < int64(batchSize) {
 			break
 		}
-		if err := WaitLogCleanupBatch(ctx); err != nil {
+		switch elapsed := time.Since(start); {
+		case elapsed < 250*time.Millisecond:
+			batchSize = min(logDetailCleanupBatchSize, batchSize*2)
+		case elapsed > time.Second:
+			batchSize = max(1, batchSize/2)
+		}
+		if err := WaitLogCleanupBatch(detailCtx); err != nil {
 			break
 		}
 	}
 	if totalDeleted > 0 {
 		logger.LogInfo(ctx, common.LogText("pruned %d log detail records older than %d days", totalDeleted, days))
 	}
+	for ctx.Err() == nil {
+		// At most 2 MiB of chunk payload per transaction at 256 KiB/chunk.
+		deleted, err := deleteExpiredLogRequestChunkBatch(ctx, cutoff, 8)
+		if err != nil {
+			logger.LogError(ctx, common.LogText("failed to prune request log chunks: %s", err.Error()))
+			break
+		}
+		if deleted == 0 || WaitLogCleanupBatch(ctx) != nil {
+			break
+		}
+	}
+}
+
+func deleteExpiredLogRequestChunkBatch(ctx context.Context, cutoff int64, limit int) (int64, error) {
+	if cutoff <= 0 || limit <= 0 {
+		return 0, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, logCleanupBatchTimeout)
+	defer cancel()
+	db := LOG_DB.WithContext(ctx)
+	// A day remains eligible for reuse until the entire UTC day is expired.
+	// The indexed anti-join skips buckets still referenced by a manifest.
+	bucket := LogRequestBucket{}
+	candidates := db.Where("bucket_day < ?", cutoff/86400).
+		Where("NOT EXISTS (?)", db.Model(&LogDetail{}).Select("1").
+			Where("request_day = log_request_buckets.bucket_day AND request_user_id = log_request_buckets.user_id")).
+		Order("bucket_day, user_id").Limit(1).Find(&bucket)
+	if candidates.Error != nil || candidates.RowsAffected == 0 {
+		return 0, candidates.Error
+	}
+	var deleted int64
+	err := db.Transaction(func(tx *gorm.DB) error {
+		found, err := lockExistingLogRequestBucket(tx, bucket.BucketDay, bucket.UserID)
+		if err != nil || !found {
+			return err
+		}
+		// A writer may have committed since discovery. Check under the same
+		// fence used to publish manifests, before fetching any chunk payload.
+		var detailID int
+		refs := tx.Model(&LogDetail{}).Select("log_id").
+			Where("request_day = ? AND request_user_id = ?", bucket.BucketDay, bucket.UserID).Limit(1).Scan(&detailID)
+		if refs.Error != nil || refs.RowsAffected > 0 {
+			return refs.Error
+		}
+		limit = min(limit, 100)
+		scope := "bucket_day = ? AND user_id = ?"
+		var keys []string
+		if err := tx.Model(&LogRequestChunk{}).Where(scope, bucket.BucketDay, bucket.UserID).
+			Order("digest").Limit(limit+1).Pluck("digest", &keys).Error; err != nil {
+			return err
+		}
+		if len(keys) > 0 {
+			res := tx.Where(scope, bucket.BucketDay, bucket.UserID).
+				Where("digest IN ?", keys[:min(len(keys), limit)]).Delete(&LogRequestChunk{})
+			if res.Error != nil {
+				return res.Error
+			}
+			deleted = res.RowsAffected
+		}
+		if len(keys) <= limit {
+			return tx.Where(scope, bucket.BucketDay, bucket.UserID).Delete(&LogRequestBucket{}).Error
+		}
+		return nil
+	})
+	return deleted, err
 }
 
 func acquireLogDetailCleanupLease(ctx context.Context, owner string) (bool, error) {

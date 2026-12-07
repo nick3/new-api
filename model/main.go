@@ -233,6 +233,9 @@ func InitDB() (err error) {
 }
 
 func InitLogDB() (err error) {
+	if err := configureLogRequestDedup(); err != nil {
+		return err
+	}
 	if os.Getenv("LOG_SQL_DSN") == "" {
 		LOG_DB = DB
 		common.SetLogDatabaseType(common.MainDatabaseType())
@@ -411,7 +414,16 @@ func migrateLOGDB() error {
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		return migrateClickHouseLogDB()
 	}
-	return LOG_DB.AutoMigrate(&Log{}, &LogDetail{})
+	if err := LOG_DB.AutoMigrate(&Log{}, &LogDetail{}); err != nil {
+		return err
+	}
+	db := LOG_DB
+	if common.UsingLogDatabase(common.DatabaseTypeMySQL) {
+		// A legacy schema default may be utf8mb3 even when log_details can
+		// store all Unicode. Preserve supplementary characters in new chunks.
+		db = db.Set("gorm:table_options", "ENGINE=InnoDB DEFAULT CHARACTER SET=utf8mb4")
+	}
+	return db.AutoMigrate(&LogRequestBucket{}, &LogRequestChunk{})
 }
 
 func migrateClickHouseLogDB() error {
