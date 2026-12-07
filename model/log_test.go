@@ -79,6 +79,13 @@ func verifyLogRequestDedup(t *testing.T) {
 		deleted, err := deleteExpiredLogDetailBatch(ctx, dayStart+int64(i+1), 1)
 		require.NoError(t, err)
 		require.EqualValues(t, 1, deleted)
+		if i == 1 && LOG_DB.Dialector.Name() == "postgres" {
+			// Both old manifests have expired. A delayed publisher can still
+			// share their bucket before the cleaner acquires its exclusive lock.
+			t.Run("cleanup_waits_for_publisher", func(t *testing.T) {
+				verifyPostgresLogRequestCleanup(t, ids[1], dayStart, body)
+			})
+		}
 		chunksDeleted, err := deleteExpiredLogRequestChunkBatch(ctx, dayStart+86400, 1)
 		require.NoError(t, err)
 		assert.EqualValues(t, i, chunksDeleted)
@@ -89,6 +96,60 @@ func verifyLogRequestDedup(t *testing.T) {
 			assert.Equal(t, LargeText(body), remaining.RequestBody)
 		}
 	}
+}
+
+func verifyPostgresLogRequestCleanup(t *testing.T, id int, dayStart int64, body string) {
+	t.Helper()
+	t.Setenv("LOG_REQUEST_DEDUP_MODE", "write")
+	require.NoError(t, configureLogRequestDedup())
+	db := LOG_DB
+	writer := db.Begin()
+	require.NoError(t, writer.Error)
+	defer writer.Rollback()
+	require.NoError(t, saveLogDetail(writer, 42, &LogDetail{LogId: id, CreatedAt: dayStart, RequestBody: LargeText(body)}))
+
+	require.NoError(t, db.Connection(func(cleaner *gorm.DB) error {
+		if err := cleaner.Exec("SET default_transaction_isolation = 'repeatable read'").Error; err != nil {
+			return err
+		}
+		defer cleaner.Exec("RESET default_transaction_isolation")
+		var pid int
+		if err := cleaner.Raw("SELECT pg_backend_pid()").Scan(&pid).Error; err != nil {
+			return err
+		}
+		LOG_DB = cleaner
+		var deleted int64
+		var cleanErr error
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			deleted, cleanErr = deleteExpiredLogRequestChunkBatch(ctx, dayStart+86400, 1)
+		}()
+		defer func() {
+			cancel()
+			<-done
+			LOG_DB = db
+		}()
+		// Observe the lock before committing. This places the GC's locking
+		// SELECT before the publisher's commit regardless of scheduler timing.
+		require.Eventually(t, func() bool {
+			var blocked bool
+			err := writer.Raw("SELECT pg_backend_pid() = ANY(pg_blocking_pids(?))", pid).Scan(&blocked).Error
+			return err == nil && blocked
+		}, 5*time.Second, 10*time.Millisecond)
+		require.NoError(t, writer.Commit().Error)
+		<-done
+		require.NoError(t, cleanErr)
+		require.Zero(t, deleted, "a committed manifest still references the bucket")
+		return nil
+	}))
+
+	details, err := GetLogDetailsByIDs([]int{id})
+	require.NoError(t, err)
+	require.NotNil(t, details[id])
+	assert.Equal(t, body, string(details[id].RequestBody))
+	require.NoError(t, db.Where("log_id = ?", id).Delete(&LogDetail{}).Error)
 }
 
 func TestLogDetailMigrationAndScopedMetadata(t *testing.T) {

@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"database/sql"
 	"math/rand/v2"
 	"sync"
 	"time"
@@ -157,6 +158,12 @@ func deleteExpiredLogRequestChunkBatch(ctx context.Context, cutoff int64, limit 
 		return 0, candidates.Error
 	}
 	var deleted int64
+	var txOptions *sql.TxOptions
+	if db.Dialector.Name() == "postgres" {
+		// After waiting for a writer's shared lock we must see its newly
+		// committed manifest, even on servers configured for repeatable read.
+		txOptions = &sql.TxOptions{Isolation: sql.LevelReadCommitted}
+	}
 	err := db.Transaction(func(tx *gorm.DB) error {
 		found, err := lockExistingLogRequestBucket(tx, bucket.BucketDay, bucket.UserID)
 		if err != nil || !found {
@@ -189,7 +196,7 @@ func deleteExpiredLogRequestChunkBatch(ctx context.Context, cutoff int64, limit 
 			return tx.Where(scope, bucket.BucketDay, bucket.UserID).Delete(&LogRequestBucket{}).Error
 		}
 		return nil
-	})
+	}, txOptions)
 	return deleted, err
 }
 
