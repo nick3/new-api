@@ -115,8 +115,11 @@ function renderDetail(open = true, entry = log) {
 }
 
 test('opening a summary loads the stable detail ID and shows the saved messages', async () => {
-  const pending = Promise.withResolvers<{ data: unknown }>()
-  get.mockReturnValueOnce(pending.promise)
+  let resolveRequest!: (response: { data: unknown }) => void
+  const pending = new Promise<{ data: unknown }>((resolve) => {
+    resolveRequest = resolve
+  })
+  get.mockReturnValueOnce(pending)
   const view = renderDetail(false)
   expect(get).not.toHaveBeenCalled()
 
@@ -134,7 +137,7 @@ test('opening a summary loads the stable detail ID and shows the saved messages'
     disableDuplicate: true,
   })
   await act(async () =>
-    pending.resolve({
+    resolveRequest({
       data: {
         success: true,
         data: {
